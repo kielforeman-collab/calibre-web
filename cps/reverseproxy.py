@@ -82,13 +82,41 @@ class ReverseProxied(object):
     def __init__(self, application,
                  script_name=None, scheme=None, forwarded_host=None, port=None):
         self.app = application
-        self.proxied = False
-        self.script_name = "/"
+        # Per-request state (script name, proxied flag) is deliberately NOT
+        # stored on this shared middleware instance: it lives in the WSGI
+        # environ of each request instead (see __call__), so concurrent
+        # requests cannot leak state into each other. The `script_name`
+        # and `is_proxied` properties below expose that per-request state
+        # to existing readers via the active Flask request context.
 
         self.env_script = script_name or os.getenv('PROXY_SCRIPT_NAME', '')
         self.env_scheme = scheme or os.getenv('PROXY_SCHEME', '')
         self.env_host = forwarded_host or os.getenv('PROXY_HOST', '')
         self.env_port = str(port or os.getenv('PROXY_PORT', '')).strip()
+
+    @property
+    def script_name(self):
+        # Per-request script name, for readers that cannot see the WSGI
+        # environ directly (e.g. the session interface). Falls back to
+        # "/" outside a request context.
+        try:
+            from flask import has_request_context, request
+        except ImportError:
+            return "/"
+        if has_request_context():
+            return request.script_root or "/"
+        return "/"
+
+    @property
+    def is_proxied(self):
+        # Per-request proxied flag, set by __call__ in the WSGI environ.
+        try:
+            from flask import has_request_context, request
+        except ImportError:
+            return False
+        if has_request_context():
+            return bool(request.environ.get("CW_IS_PROXIED", False))
+        return False
 
     @staticmethod
     def _apply_port_to_host(host, port):
@@ -140,26 +168,41 @@ class ReverseProxied(object):
                 else:
                     environ["REMOTE_ADDR"] = client_address
 
-        self.proxied = False
-        self.script_name = "/"
+        # Proxy-supplied Host/Scheme/Script-Name headers are only honoured
+        # when the direct peer is a configured trusted proxy (same trust
+        # boundary as X-Forwarded-For and the reverse proxy auth headers
+        # above). Otherwise any remote client could rewrite the app's URL
+        # prefix, scheme or host. The PROXY_* environment variables are
+        # local admin configuration, not client input, and remain valid
+        # fallbacks for untrusted peers.
+        trusted_proxy = is_trusted_proxy_source(direct_peer_addr, trusted_proxy_config)
 
-        script_name = environ.get('HTTP_X_SCRIPT_NAME', self.env_script)
+        proxied = False
+
+        script_name = environ.get('HTTP_X_SCRIPT_NAME', '') if trusted_proxy else ''
+        if not script_name:
+            script_name = self.env_script
         if script_name:
-            self.proxied = True
+            proxied = True
             environ['SCRIPT_NAME'] = script_name
-            self.script_name = script_name
             path_info = environ.get('PATH_INFO', '')
             if path_info and path_info.startswith(script_name):
                 environ['PATH_INFO'] = path_info[len(script_name):]
 
-        scheme = (
-            environ.get('HTTP_X_SCHEME', '') or
-            environ.get('HTTP_X_FORWARDED_PROTO', '')
-        ) or self.env_scheme
+        scheme = ''
+        if trusted_proxy:
+            scheme = (
+                environ.get('HTTP_X_SCHEME', '') or
+                environ.get('HTTP_X_FORWARDED_PROTO', '')
+            )
+        if not scheme:
+            scheme = self.env_scheme
         if scheme:
             environ['wsgi.url_scheme'] = scheme
 
-        host = environ.get('HTTP_X_FORWARDED_HOST', '') or self.env_host
+        host = environ.get('HTTP_X_FORWARDED_HOST', '') if trusted_proxy else ''
+        if not host:
+            host = self.env_host
         host_from_proxy_or_env = bool(host)
         if not host:
             host = environ.get('HTTP_HOST', '')
@@ -167,10 +210,10 @@ class ReverseProxied(object):
         if host:
             environ['HTTP_HOST'] = host
         if host_from_proxy_or_env or (self.env_port and host):
-            self.proxied = True
+            proxied = True
+
+        # Per-request state in the WSGI environ, not on this shared
+        # instance, so concurrent requests cannot poison each other.
+        environ["CW_IS_PROXIED"] = proxied
 
         return self.app(environ, start_response)
-
-    @property
-    def is_proxied(self):
-        return self.proxied

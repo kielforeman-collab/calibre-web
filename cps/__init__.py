@@ -25,7 +25,7 @@ import sys
 import os
 import mimetypes
 
-from flask import Flask
+from flask import Flask, has_request_context, request
 from flask.sessions import SecureCookieSessionInterface
 from flask_themes2 import Themes
 from .MyLoginManager import MyLoginManager
@@ -120,8 +120,14 @@ else:
 
 class ScriptNameSessionInterface(SecureCookieSessionInterface):
     def get_cookie_path(self, app):
-        # Called once per response, after request context exists
-        return app.wsgi_app.script_name.rstrip("/") or "/"
+        # Called once per response, after request context exists. Read the
+        # per-request script root from the active request context instead
+        # of shared mutable state on the ReverseProxied singleton, so
+        # concurrent requests behind different prefixes cannot poison
+        # each other's session cookie path.
+        if has_request_context():
+            return request.script_root.rstrip("/") or "/"
+        return "/"
 
 
 def create_app():
