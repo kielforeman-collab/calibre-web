@@ -90,24 +90,31 @@ sqlalchemy_version2 = ([int(x) if x.isnumeric() else 0 for x in sql_version.spli
 
 @app.after_request
 def add_security_headers(resp):
-    default_src = ([host.strip() for host in config.config_trustedhosts.split(',') if host] +
-                   ["'self'", "'unsafe-inline'", "'unsafe-eval'"])
-    csp = "default-src " + ' '.join(default_src)
-    if request.endpoint == "web.read_book" and config.config_use_google_drive:
-        csp +=" blob: "
-    csp += "; font-src 'self' data:"
-    if request.endpoint == "web.read_book":
-        csp += " blob: "
-    csp += "; img-src 'self'"
-    if request.path.startswith("/author/") and config.config_use_goodreads:
-        csp += " images.gr-assets.com i.gr-assets.com s.gr-assets.com"
-    csp += " data:"
-    if request.endpoint == "edit-book.show_edit_book" or config.config_use_google_drive:
-        csp += " *"
-    if request.endpoint == "web.read_book":
-        csp += " blob: ; style-src-elem 'self' blob: 'unsafe-inline'"
-    csp += "; object-src 'none';"
-    resp.headers['Content-Security-Policy'] = csp
+    if (request.endpoint == "web.serve_book"
+            and (request.view_args or {}).get("book_format", "").split(".")[0].upper() == "TXT"):
+        # Raw text books are untrusted user content: serve them as inert
+        # text with no active content allowed, so embedded HTML/JS can
+        # never execute in the application origin.
+        resp.headers['Content-Security-Policy'] = "default-src 'none'; sandbox"
+    else:
+        default_src = ([host.strip() for host in config.config_trustedhosts.split(',') if host] +
+                       ["'self'", "'unsafe-inline'", "'unsafe-eval'"])
+        csp = "default-src " + ' '.join(default_src)
+        if request.endpoint == "web.read_book" and config.config_use_google_drive:
+            csp +=" blob: "
+        csp += "; font-src 'self' data:"
+        if request.endpoint == "web.read_book":
+            csp += " blob: "
+        csp += "; img-src 'self'"
+        if request.path.startswith("/author/") and config.config_use_goodreads:
+            csp += " images.gr-assets.com i.gr-assets.com s.gr-assets.com"
+        csp += " data:"
+        if request.endpoint == "edit-book.show_edit_book" or config.config_use_google_drive:
+            csp += " *"
+        if request.endpoint == "web.read_book":
+            csp += " blob: ; style-src-elem 'self' blob: 'unsafe-inline'"
+        csp += "; object-src 'none';"
+        resp.headers['Content-Security-Policy'] = csp
     resp.headers['X-Content-Type-Options'] = 'nosniff'
     resp.headers['X-Frame-Options'] = 'SAMEORIGIN'
     resp.headers['X-XSS-Protection'] = '1; mode=block'
@@ -1246,7 +1253,13 @@ def serve_book(book_id, book_format, anyname):
                         text_data = rawdata.decode(result['encoding'], 'surrogatepass').encode('utf-8', 'surrogatepass')
                     else:
                         text_data = rawdata.decode(result['encoding'], 'ignore').encode('utf-8', 'ignore')
-                return make_response(text_data)
+                # Plain-text books are untrusted content: never serve them
+                # as text/html, or embedded HTML/JavaScript would execute
+                # in the application origin (stored XSS).
+                response = make_response(text_data)
+                response.headers['Content-Type'] = 'text/plain; charset=utf-8'
+                response.headers['Content-Security-Policy'] = "default-src 'none'; sandbox"
+                return response
             except FileNotFoundError:
                 log.error("File Not Found")
                 return "File Not Found"
